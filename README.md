@@ -41,6 +41,15 @@ $client->flush();
 register_shutdown_function([$client, 'flush']);
 ```
 
+> **HTTPS is required.** A non-`https` URL throws `InvalidArgumentException` at
+> construction so the auth token is never sent in cleartext — `http` is allowed
+> only to `localhost`, or anywhere with `new KamoriClient(..., allowInsecure: true)`.
+>
+> **Destructor flush is best-effort.** `__destruct` performs a single send with a
+> 2-second timeout and no retries, so a slow or unreachable ingest server cannot
+> hang request teardown. Call `flush()` explicitly for at-least-once retry
+> semantics.
+
 ---
 
 ## Monolog 3 handler
@@ -179,10 +188,44 @@ $client = new KamoriClient(
 
 ---
 
+## Trace correlation
+
+Kamori attaches a `trace_id` (and `span_id`) to every event so logs across services join
+into one chain — query it with the `trace_logs` MCP tool. An explicit `trace_id` on the
+event always wins.
+
+```php
+use Kamori\TraceContext;
+
+// Reuse an inbound W3C traceparent so the id is shared across services, else generate one.
+$traceId = TraceContext::parseTraceparent($_SERVER['HTTP_TRACEPARENT'] ?? null)
+    ?? TraceContext::generate();
+TraceContext::set($traceId);
+
+// ... every Kamori log during this request now carries $traceId ...
+
+TraceContext::clear();   // at end of request
+```
+
+In Laravel, set the id in a middleware; the Monolog handler picks it up automatically.
+
+### OpenTelemetry (optional)
+
+If the OpenTelemetry PHP API is installed, the active span's `trace_id`/`span_id` are
+attached automatically — no code change and no hard dependency:
+
+```php
+// Inside an active OTel span, this log carries the span's trace_id + span_id:
+$logger->info('charging card');
+```
+
+---
+
 ## Requirements
 
 - PHP 8.1+
 - `openssl` extension (enabled by default) for HTTPS
+- OpenTelemetry trace correlation is optional (`composer require open-telemetry/api`)
 - Monolog 3.x (optional, only needed for `KamoriHandler`)
 - Laravel 10+ (optional, only needed for `KamoriServiceProvider`)
 

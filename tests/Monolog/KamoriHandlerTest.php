@@ -41,7 +41,7 @@ class SpyKamoriClient extends KamoriClient
      *
      * {@inheritdoc}
      */
-    public function flush(): void
+    public function flush(bool $bestEffort = false): void
     {
         $this->flushCount++;
     }
@@ -52,7 +52,7 @@ class SpyKamoriClient extends KamoriClient
      *
      * {@inheritdoc}
      */
-    protected function send(array $events): bool|int
+    protected function send(array $events, float $timeout = 10.0): bool|int
     {
         return true;
     }

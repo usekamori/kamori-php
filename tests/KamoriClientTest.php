@@ -32,14 +32,18 @@ class TestableKamoriClient extends KamoriClient
      */
     public array $sleeps = [];
 
+    /** @var array<int, float> Timeout passed to each send() call. */
+    public array $timeouts = [];
+
     /**
      * Override send() to record calls and return queued responses.
      *
      * {@inheritdoc}
      */
-    protected function send(array $events): bool|int
+    protected function send(array $events, float $timeout = 10.0): bool|int
     {
         $this->calls[] = $events;
+        $this->timeouts[] = $timeout;
         return array_shift($this->responses) ?? true;
     }
 }
@@ -320,7 +324,6 @@ class KamoriClientTest extends TestCase
 
         $ref = new \ReflectionClass(\Kamori\KamoriClient::class);
         $prop = $ref->getProperty('token');
-        $prop->setAccessible(true);
 
         $this->assertSame('my-secret', $prop->getValue($client));
     }
@@ -331,7 +334,6 @@ class KamoriClientTest extends TestCase
 
         $ref = new \ReflectionClass(\Kamori\KamoriClient::class);
         $prop = $ref->getProperty('token');
-        $prop->setAccessible(true);
 
         $this->assertNull($prop->getValue($client));
     }
@@ -360,7 +362,6 @@ class KamoriClientTest extends TestCase
 
         $ref = new \ReflectionClass(\Kamori\KamoriClient::class);
         $prop = $ref->getProperty('url');
-        $prop->setAccessible(true);
 
         // The stored URL may or may not have a trailing slash — what matters is
         // that /v1/ingest is constructed correctly in send(). We verify the url
@@ -416,7 +417,7 @@ class KamoriClientTest extends TestCase
             /** @var array<int, array<int, array<string, mixed>>> */
             public static array $sink = [];
 
-            protected function send(array $events): bool|int
+            protected function send(array $events, float $timeout = 10.0): bool|int
             {
                 self::$sink[] = $events;
                 return true;
@@ -434,5 +435,70 @@ class KamoriClientTest extends TestCase
 
         $this->assertCount(1, $clientClass::$sink, 'Destructor must flush remaining events');
         $this->assertSame('destructor-test', $clientClass::$sink[0][0]['message']);
+    }
+
+    // -------------------------------------------------------------------------
+    // F11 — URL scheme enforcement (no cleartext token)
+    // -------------------------------------------------------------------------
+
+    public function testRejectsPlaintextHttpToRemoteHost(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessageMatches('/plaintext http/');
+        new KamoriClient(url: 'http://kamori.example.com', token: 'secret');
+    }
+
+    public function testRejectsUnsupportedScheme(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        new KamoriClient(url: 'ftp://example.com', token: 'secret');
+    }
+
+    public function testAllowsHttps(): void
+    {
+        $client = new KamoriClient(url: 'https://example.com', token: 'secret');
+        $this->assertInstanceOf(KamoriClient::class, $client);
+    }
+
+    public function testAllowsLocalhostHttp(): void
+    {
+        $client = new KamoriClient(url: 'http://localhost:3110', token: 'secret');
+        $this->assertInstanceOf(KamoriClient::class, $client);
+    }
+
+    public function testAllowsPlaintextHttpWithOptIn(): void
+    {
+        $client = new KamoriClient(url: 'http://kamori.example.com', token: 'secret', allowInsecure: true);
+        $this->assertInstanceOf(KamoriClient::class, $client);
+    }
+
+    // -------------------------------------------------------------------------
+    // F12 — best-effort destructor flush (bounded, no retries)
+    // -------------------------------------------------------------------------
+
+    public function testBestEffortFlushDoesNotRetry(): void
+    {
+        $dropped = [];
+        $client = new TestableKamoriClient(
+            url: 'https://example.com',
+            onDrop: function (array $events) use (&$dropped): void {
+                $dropped[] = $events;
+            },
+        );
+        // Would fail on every attempt — a normal flush would retry, best-effort must not.
+        $client->responses = [false, false, false, false];
+        $client->log(['message' => 'x']);
+        $client->flush(bestEffort: true);
+
+        $this->assertCount(1, $client->calls, 'best-effort flush must make a single attempt');
+        $this->assertCount(1, $dropped, 'events dropped after the single failed attempt');
+    }
+
+    public function testBestEffortFlushUsesShortTimeout(): void
+    {
+        $client = new TestableKamoriClient(url: 'https://example.com');
+        $client->log(['message' => 'x']);
+        $client->flush(bestEffort: true);
+        $this->assertSame(2.0, $client->timeouts[0], 'destructor flush uses the short timeout');
     }
 }

@@ -30,6 +30,17 @@ class KamoriClient
     /** Retry delay schedule in seconds: 0.25s → 1s → 4s */
     private const RETRY_DELAYS = [0.25, 1.0, 4.0];
 
+    /** Socket timeout (seconds) for a normal send. */
+    private const DEFAULT_TIMEOUT = 10.0;
+
+    /**
+     * Shorter timeout for the best-effort flush in __destruct, so a slow or
+     * unreachable ingest server cannot block request teardown for ~15s.
+     */
+    private const DESTRUCT_TIMEOUT = 2.0;
+
+    private const LOOPBACK_HOSTS = ['localhost', '127.0.0.1', '::1'];
+
     /**
      * @param string        $url        Base URL of your Kamori ingest server.
      * @param string|null   $token      Auth token sent as Authorization: Bearer header.
@@ -46,19 +57,51 @@ class KamoriClient
         private readonly int $batchSize = 50,
         private readonly int $maxBuffer = 250,
         ?callable $onDrop = null,
+        private readonly bool $allowInsecure = false,
     ) {
+        self::assertUrlScheme($url, $allowInsecure);
         $this->onDrop = $onDrop;
+    }
+
+    /**
+     * Reject a URL that would send the auth token in cleartext. https is always
+     * allowed; http only to a loopback host, or anywhere when $allowInsecure is
+     * set.
+     *
+     * @throws \InvalidArgumentException
+     */
+    private static function assertUrlScheme(string $url, bool $allowInsecure): void
+    {
+        $scheme = strtolower((string) parse_url($url, PHP_URL_SCHEME));
+        if ($scheme === 'https') {
+            return;
+        }
+        if ($scheme === 'http') {
+            $host = strtolower((string) parse_url($url, PHP_URL_HOST));
+            if (in_array($host, self::LOOPBACK_HOSTS, true) || $allowInsecure) {
+                return;
+            }
+            throw new \InvalidArgumentException(
+                "Refusing to send over plaintext http:// to '{$host}' "
+                . '(the Authorization token would be exposed); use https, or pass '
+                . 'allowInsecure: true for a trusted network.'
+            );
+        }
+        throw new \InvalidArgumentException(
+            "Unsupported URL scheme '{$scheme}' (expected https)."
+        );
     }
 
     /**
      * Flush any remaining buffered events when the object is destroyed.
      *
-     * This ensures events logged in a web request are delivered even when
-     * flush() is not called explicitly at the end of the request.
+     * Best-effort only: a single short-timeout send with no retries, so events
+     * logged in a request are still delivered on the happy path without a
+     * failing ingest server hanging request teardown.
      */
     public function __destruct()
     {
-        $this->flush();
+        $this->flush(bestEffort: true);
     }
 
     /**
@@ -68,6 +111,10 @@ class KamoriClient
      */
     public function log(array $event): void
     {
+        // Auto-attach ambient trace context (TraceContext::set / OpenTelemetry
+        // span) unless the caller set trace_id explicitly. Caller fields win.
+        $event = TraceContext::apply($event);
+
         // Drop new events once the buffer cap is reached to keep memory bounded.
         if (count($this->buffer) >= $this->maxBuffer) {
             $this->drop([$event]);
@@ -85,7 +132,7 @@ class KamoriClient
      * Flush all buffered events to the ingest server immediately.
      * Fire-and-forget on success; retries on failure.
      */
-    public function flush(): void
+    public function flush(bool $bestEffort = false): void
     {
         if (empty($this->buffer)) {
             return;
@@ -95,6 +142,19 @@ class KamoriClient
         // calls during the send accumulate in a new batch
         $events = $this->buffer;
         $this->buffer = [];
+
+        if ($bestEffort) {
+            // One attempt, short timeout, no retries — never blocks or throws
+            // (used by __destruct so request teardown cannot hang).
+            try {
+                if ($this->send($events, self::DESTRUCT_TIMEOUT) !== true) {
+                    $this->drop($events);
+                }
+            } catch (\Throwable) {
+                $this->drop($events);
+            }
+            return;
+        }
 
         $this->sendWithRetry($events);
     }
@@ -149,7 +209,7 @@ class KamoriClient
      * @return true|int|false  true on success, HTTP status int on HTTP error,
      *                         false on network/serialisation failure.
      */
-    protected function send(array $events): bool|int
+    protected function send(array $events, float $timeout = self::DEFAULT_TIMEOUT): bool|int
     {
         try {
             $body = json_encode($events, JSON_THROW_ON_ERROR);
@@ -174,7 +234,7 @@ class KamoriClient
                 'method'        => 'POST',
                 'header'        => implode("\r\n", $headers),
                 'content'       => $body,
-                'timeout'       => 10,
+                'timeout'       => $timeout,
                 // Don't throw on non-2xx — we need to read the status code
                 'ignore_errors' => true,
             ],
